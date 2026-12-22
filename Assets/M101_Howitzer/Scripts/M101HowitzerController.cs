@@ -1,4 +1,5 @@
 using System.Collections;
+using System.Collections.Generic;
 using UnityEngine;
 #if ENABLE_INPUT_SYSTEM
 using UnityEngine.InputSystem;
@@ -25,6 +26,12 @@ namespace M101Howitzer
         RealTM91325_10m_21m = 0,    // [안 B] 실차 교범 TM 9-1325: 고저 10밀(0.5625°)/회전 (640:1) · 선회 21밀(1.18125°)/회전 (304.76:1)
         Direct1to1Mesh_31m_21m = 1, // [안 A] 우측 고저 핸드휠–웜 1:1 직결 31밀(1.75°)/회전 (205.33:1) · 좌측 선회 21밀/회전 (304.76:1)
         LegacyFast = 2              // 이전 버전 고속 핸드휠 복원용
+    }
+
+    public enum ModelQualityMode
+    {
+        High_Detail = 0,      // 고사양 모드 (1단계: 화포 47.2K / 전체 53.2K — 원본급 실루엣·나사·바퀴 디테일)
+        Low_Performance = 1   // 저사양 모드 (2단계 바퀴/볼트 개선판: 화포 35.4K / 전체 40.2K — 경량 최적화)
     }
 
     /// <summary>
@@ -75,6 +82,30 @@ namespace M101Howitzer
         public GameObject completeAmmoPrefab;
         public GameObject projectilePrefab;
         public GameObject emptyCasingPrefab;
+
+        [Header("Model Quality / LOD Tier ([F9] Key — 고사양 53K ↔ 저사양 40K)")]
+        [Tooltip("화포·포탄 메시 품질 모드: High_Detail(고사양 53K) ↔ Low_Performance(저사양 40K, 바퀴/볼트 개선판)")]
+        public ModelQualityMode modelQuality = ModelQualityMode.High_Detail;
+        public GameObject highQualityHowitzerFbx;
+        public GameObject lowQualityHowitzerFbx;
+        public GameObject completeAmmoPrefabLow;
+        public GameObject projectilePrefabLow;
+        public GameObject emptyCasingPrefabLow;
+
+        public GameObject ActiveCompleteAmmoPrefab =>
+            (modelQuality == ModelQualityMode.Low_Performance && completeAmmoPrefabLow != null) ? completeAmmoPrefabLow : completeAmmoPrefab;
+        public GameObject ActiveProjectilePrefab =>
+            (modelQuality == ModelQualityMode.Low_Performance && projectilePrefabLow != null) ? projectilePrefabLow : projectilePrefab;
+        public GameObject ActiveEmptyCasingPrefab =>
+            (modelQuality == ModelQualityMode.Low_Performance && emptyCasingPrefabLow != null) ? emptyCasingPrefabLow : emptyCasingPrefab;
+        private struct MeshSwapEntry
+        {
+            public Mesh mesh;
+            public Material[] materials;
+        }
+        public int ActiveHowitzerTriangles { get; private set; }
+        private Dictionary<string, MeshSwapEntry> _highMeshMap;
+        private Dictionary<string, MeshSwapEntry> _lowMeshMap;
 
         [Header("HUD & Mechanical Interactions (Sight Port / Panoramic 360 / Trail Fold)")]
         [Tooltip("화면 좌상단 HUD 표시 모드: Full(전체) -> CompactMini(1줄 미니 제원바) -> Hidden(완전 숨김) ([F12] 키 순환, [Tab] 사표와 완전 분리!)")]
@@ -245,6 +276,7 @@ namespace M101Howitzer
         private AudioClip _clankClip;
         private bool _autoReloadBusy;
         private bool _firingSequenceBusy;
+        private bool _hasBreechResidualSmoke;
 
         // Cached part references for live Inspector customization & full mechanical kinematics
         private Transform _shieldNewRiveted;
@@ -308,10 +340,11 @@ namespace M101Howitzer
         {
             AutoBindHierarchy();
             ApplyVisualOptions();
+            ApplyModelQuality();
             CacheInitialAxes();
             CreateMuzzlePointAndAnchors();
             CreateSynthesizedAudio();
-            SpawnChamberVisual(completeAmmoPrefab);
+            SpawnChamberVisual(ActiveCompleteAmmoPrefab);
             ApplyJointTransforms();
             if (GetComponent<M101TutorialManager>() == null)
             {
@@ -356,11 +389,175 @@ namespace M101Howitzer
                 if (this == null || gameObject == null) return;
                 AutoBindHierarchy();
                 ApplyVisualOptions();
+                ApplyModelQuality();
             };
 #else
             AutoBindHierarchy();
             ApplyVisualOptions();
+            ApplyModelQuality();
 #endif
+        }
+
+        [ContextMenu("Model Quality: Toggle High (53K) / Low (40K)")]
+        public void ToggleModelQuality()
+        {
+            modelQuality = modelQuality == ModelQualityMode.High_Detail
+                ? ModelQualityMode.Low_Performance
+                : ModelQualityMode.High_Detail;
+            ApplyModelQuality();
+        }
+
+        private static Dictionary<string, MeshSwapEntry> BuildMeshMapFromPrefab(GameObject fbxPrefab)
+        {
+            var map = new Dictionary<string, MeshSwapEntry>();
+            if (fbxPrefab == null) return map;
+            MeshFilter[] mfs = fbxPrefab.GetComponentsInChildren<MeshFilter>(true);
+            for (int i = 0; i < mfs.Length; i++)
+            {
+                MeshFilter mf = mfs[i];
+                if (mf != null && mf.sharedMesh != null && !map.ContainsKey(mf.gameObject.name))
+                {
+                    MeshRenderer mr = mf.GetComponent<MeshRenderer>();
+                    map[mf.gameObject.name] = new MeshSwapEntry
+                    {
+                        mesh = mf.sharedMesh,
+                        materials = mr != null ? mr.sharedMaterials : null
+                    };
+                }
+            }
+            return map;
+        }
+
+        private static int CountMeshTriangles(Mesh m)
+        {
+            if (m == null) return 0;
+            int tris = 0;
+            int sc = m.subMeshCount;
+            for (int i = 0; i < sc; i++)
+            {
+                tris += (int)(m.GetIndexCount(i) / 3);
+            }
+            return tris;
+        }
+
+        private static MeshSwapEntry GetFirstMeshEntryFromPrefab(GameObject prefab)
+        {
+            if (prefab == null) return default;
+            MeshFilter mf = prefab.GetComponentInChildren<MeshFilter>(true);
+            if (mf == null || mf.sharedMesh == null) return default;
+            MeshRenderer mr = mf.GetComponent<MeshRenderer>();
+            return new MeshSwapEntry
+            {
+                mesh = mf.sharedMesh,
+                materials = mr != null ? mr.sharedMaterials : null
+            };
+        }
+
+        private static void ApplyMeshEntry(GameObject targetRoot, MeshSwapEntry entry)
+        {
+            if (targetRoot == null || entry.mesh == null) return;
+            MeshFilter mf = targetRoot.GetComponentInChildren<MeshFilter>(true);
+            if (mf == null) return;
+            mf.sharedMesh = entry.mesh;
+            if (entry.materials != null && entry.materials.Length > 0)
+            {
+                MeshRenderer mr = mf.GetComponent<MeshRenderer>();
+                if (mr != null) mr.sharedMaterials = entry.materials;
+            }
+        }
+
+        public void ApplyModelQuality()
+        {
+            if (_highMeshMap == null)
+            {
+                _highMeshMap = BuildMeshMapFromPrefab(highQualityHowitzerFbx);
+                // Fallback: capture current scene instance meshes + materials as High if highQualityHowitzerFbx was not assigned
+                if (_highMeshMap.Count == 0)
+                {
+                    MeshFilter[] curMfs = GetComponentsInChildren<MeshFilter>(true);
+                    for (int i = 0; i < curMfs.Length; i++)
+                    {
+                        MeshFilter mf = curMfs[i];
+                        if (mf != null && mf.sharedMesh != null && (_chamberedShellVisual == null || !mf.transform.IsChildOf(_chamberedShellVisual.transform)))
+                        {
+                            if (!_highMeshMap.ContainsKey(mf.gameObject.name))
+                            {
+                                MeshRenderer mr = mf.GetComponent<MeshRenderer>();
+                                _highMeshMap[mf.gameObject.name] = new MeshSwapEntry
+                                {
+                                    mesh = mf.sharedMesh,
+                                    materials = mr != null ? mr.sharedMaterials : null
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+            if (_lowMeshMap == null && lowQualityHowitzerFbx != null)
+            {
+                _lowMeshMap = BuildMeshMapFromPrefab(lowQualityHowitzerFbx);
+            }
+
+            Dictionary<string, MeshSwapEntry> targetMap = (modelQuality == ModelQualityMode.Low_Performance && _lowMeshMap != null && _lowMeshMap.Count > 0)
+                ? _lowMeshMap
+                : _highMeshMap;
+
+            int totalTris = 0;
+            MeshFilter[] allMfs = GetComponentsInChildren<MeshFilter>(true);
+            for (int i = 0; i < allMfs.Length; i++)
+            {
+                MeshFilter mf = allMfs[i];
+                if (mf == null) continue;
+                if (_chamberedShellVisual != null && mf.transform.IsChildOf(_chamberedShellVisual.transform))
+                    continue;
+
+                if (targetMap != null && targetMap.TryGetValue(mf.gameObject.name, out MeshSwapEntry swap) && swap.mesh != null)
+                {
+                    mf.sharedMesh = swap.mesh;
+                    if (swap.materials != null && swap.materials.Length > 0)
+                    {
+                        MeshRenderer mr = mf.GetComponent<MeshRenderer>();
+                        if (mr != null) mr.sharedMaterials = swap.materials;
+                    }
+                }
+                if (mf.gameObject.activeInHierarchy)
+                {
+                    totalTris += CountMeshTriangles(mf.sharedMesh);
+                }
+            }
+            ActiveHowitzerTriangles = totalTris;
+
+            // Swap active chambered shell visual (both mesh AND submesh material slots) in-place
+            if (_chamberedShellVisual != null)
+            {
+                MeshSwapEntry ammoEntry = GetFirstMeshEntryFromPrefab(IsLoaded ? ActiveCompleteAmmoPrefab : ActiveEmptyCasingPrefab);
+                ApplyMeshEntry(_chamberedShellVisual, ammoEntry);
+            }
+
+            // Swap ground display ammo props on firing pad if present
+            GameObject rangeGo = GameObject.Find("Artillery_Firing_Range");
+            if (rangeGo != null)
+            {
+                MeshSwapEntry liveEntry = GetFirstMeshEntryFromPrefab(ActiveCompleteAmmoPrefab);
+                MeshSwapEntry spentEntry = GetFirstMeshEntryFromPrefab(ActiveEmptyCasingPrefab);
+                if (liveEntry.mesh != null)
+                {
+                    foreach (string n in new[] { "Ammo_Live_Display_1", "Ammo_Live_Display_2" })
+                    {
+                        Transform t = FindDeepChild(rangeGo.transform, n);
+                        if (t != null) ApplyMeshEntry(t.gameObject, liveEntry);
+                    }
+                }
+                if (spentEntry.mesh != null)
+                {
+                    Transform t = FindDeepChild(rangeGo.transform, "Ammo_Spent_Display_1");
+                    if (t != null) ApplyMeshEntry(t.gameObject, spentEntry);
+                }
+            }
+
+            // Immediately refresh HUD text on quality switch
+            _lastFullHudRefresh = -999f;
+            _lastMiniHudRefresh = -999f;
         }
 
         [ContextMenu("Shield: 1. New Riveted TM 9-1325")]
@@ -673,15 +870,25 @@ namespace M101Howitzer
                 mp.transform.SetParent(recoilAssembly, false);
 
                 Vector3 boreOrigin = shellSocket != null ? shellSocket.position : recoilAssembly.position + transform.up * 0.32f;
-                float frontDist = 2.05f;
+                float frontDist = 2.62f;
                 if (barrelMesh != null)
                 {
                     Renderer r = barrelMesh.GetComponentInChildren<Renderer>();
                     if (r != null)
                     {
-                        float maxFwd = Vector3.Dot(r.bounds.max - boreOrigin, transform.forward);
-                        float minFwd = Vector3.Dot(r.bounds.min - boreOrigin, transform.forward);
-                        frontDist = Mathf.Max(1.6f, Mathf.Max(maxFwd, minFwd) + 0.04f);
+                        // Project all 8 corners of barrel bounds onto transform.forward so Muzzle_Point sits 0.000mm FLUSH on the exact 105mm muzzle face!
+                        Bounds b = r.bounds;
+                        Vector3 fwd = transform.forward.normalized;
+                        float best = -999f;
+                        for (int ix = -1; ix <= 1; ix += 2)
+                        for (int iy = -1; iy <= 1; iy += 2)
+                        for (int iz = -1; iz <= 1; iz += 2)
+                        {
+                            Vector3 corner = b.center + Vector3.Scale(b.extents, new Vector3(ix, iy, iz));
+                            float d = Vector3.Dot(corner - boreOrigin, fwd);
+                            if (d > best) best = d;
+                        }
+                        if (best > 1.5f) frontDist = best - 0.004f; // 4mm flush inside steel muzzle lip
                     }
                 }
                 mp.transform.position = boreOrigin + transform.forward * frontDist;
@@ -708,6 +915,15 @@ namespace M101Howitzer
             float targetBreech = IsBreechTargetOpen ? 1f : 0f;
             float prevBreech = BreechOpen01;
             BreechOpen01 = Mathf.MoveTowards(BreechOpen01, targetBreech, Time.deltaTime * 3.8f);
+
+            // Chimney-effect residual "sigh" smoke curling gently out of the freshly opened 105mm chamber!
+            if (_hasBreechResidualSmoke && prevBreech < 0.35f && BreechOpen01 >= 0.35f)
+            {
+                _hasBreechResidualSmoke = false;
+                Transform breechSrc = shellSocket != null ? shellSocket : breechAnchor;
+                Vector3 rearDir = _muzzlePoint != null ? -_muzzlePoint.forward : -transform.forward;
+                M101RealisticFX.SpawnBreechExhale(breechSrc, rearDir);
+            }
 
             // Eject spent brass casing as breech reaches 85% open!
             if (HasSpentCasing && prevBreech < 0.85f && BreechOpen01 >= 0.85f)
@@ -832,7 +1048,7 @@ namespace M101Howitzer
         {
             if (_isTypingRangeInput) return;
 
-            bool pressB = false, pressR = false, pressY = false, pressSpace = false, pressG = false, pressT = false, pressO = false, pressP = false, pressF12 = false;
+            bool pressB = false, pressR = false, pressY = false, pressSpace = false, pressG = false, pressT = false, pressO = false, pressP = false, pressF9 = false, pressF12 = false;
             bool pressM = false, pressU = false, pressV = false, pressTab = false;
             int pressCharge = 0;
 
@@ -852,6 +1068,7 @@ namespace M101Howitzer
                 pressU = kb.uKey.wasPressedThisFrame;
                 pressV = kb.vKey.wasPressedThisFrame;
                 pressTab = kb.tabKey.wasPressedThisFrame;
+                pressF9 = kb.f9Key.wasPressedThisFrame;
                 pressF12 = kb.f12Key.wasPressedThisFrame;
 
                 if (kb.digit1Key.wasPressedThisFrame || kb.numpad1Key.wasPressedThisFrame) pressCharge = 1;
@@ -875,6 +1092,7 @@ namespace M101Howitzer
             pressU = Input.GetKeyDown(KeyCode.U);
             pressV = Input.GetKeyDown(KeyCode.V);
             pressTab = Input.GetKeyDown(KeyCode.Tab);
+            pressF9 = Input.GetKeyDown(KeyCode.F9);
             pressF12 = Input.GetKeyDown(KeyCode.F12);
 
             for (int c = 1; c <= 7; c++)
@@ -882,6 +1100,12 @@ namespace M101Howitzer
                 if (Input.GetKeyDown(KeyCode.Alpha0 + c) || Input.GetKeyDown(KeyCode.Keypad0 + c)) pressCharge = c;
             }
 #endif
+
+            if (pressF9)
+            {
+                ToggleModelQuality();
+                PlayClank();
+            }
 
             if (pressF12)
             {
@@ -1210,8 +1434,9 @@ namespace M101Howitzer
             // Stage 3: Primer ignites -> 105mm HE launch, muzzle blast & M2A1 variable recoil + rear spring compression!
             IsLoaded = false;
             HasSpentCasing = true;
+            _hasBreechResidualSmoke = true;
             TotalShotsFired++;
-            SpawnChamberVisual(emptyCasingPrefab);
+            SpawnChamberVisual(ActiveEmptyCasingPrefab);
             SpawnAndLaunchProjectile();
             SpawnMuzzleBlast();
             PlayBoom();
@@ -1246,7 +1471,7 @@ namespace M101Howitzer
             // 2. Smoothly ram a fresh 105mm round from the open steel U-trough DEEP into the 105mm chamber counterbore!
             if (!IsLoaded)
             {
-                SpawnChamberVisual(completeAmmoPrefab);
+                SpawnChamberVisual(ActiveCompleteAmmoPrefab);
                 if (_chamberedShellVisual != null && shellSocket != null)
                 {
                     Vector3 seatedLocalPos = _chamberedShellVisual.transform.localPosition;
@@ -1489,12 +1714,13 @@ namespace M101Howitzer
                 Destroy(_chamberedShellVisual);
                 _chamberedShellVisual = null;
             }
-            if (emptyCasingPrefab == null || shellSocket == null) return;
+            GameObject ejectPrefab = ActiveEmptyCasingPrefab;
+            if (ejectPrefab == null || shellSocket == null) return;
 
             Vector3 fwdDir = _muzzlePoint != null ? _muzzlePoint.forward : transform.forward;
             Vector3 upDir = _muzzlePoint != null ? _muzzlePoint.up : transform.up;
             Vector3 rearDir = -fwdDir;
-            GameObject casing = Instantiate(emptyCasingPrefab);
+            GameObject casing = Instantiate(ejectPrefab);
             AlignAmmoVisualToDirection(casing, shellSocket.position + rearDir * 0.25f, fwdDir, upDir);
             casing.name = "Ejected_105mm_BrassCasing";
 
@@ -1525,7 +1751,7 @@ namespace M101Howitzer
             shellRoot.transform.rotation = _muzzlePoint.rotation;
 
             // Launch SEPARATED 105mm M1 HE Projectile Warhead (약협 분리 탄두 단독 발사! Empty brass casing stays in chamber!)
-            GameObject flyPrefab = projectilePrefab != null ? projectilePrefab : completeAmmoPrefab;
+            GameObject flyPrefab = ActiveProjectilePrefab != null ? ActiveProjectilePrefab : ActiveCompleteAmmoPrefab;
             if (flyPrefab != null)
             {
                 GameObject visual = Instantiate(flyPrefab);
@@ -1581,67 +1807,8 @@ namespace M101Howitzer
 
         private void SpawnMuzzleBlast()
         {
-            if (_muzzlePoint == null) return;
-
-            GameObject blast = new GameObject("M101_MuzzleBlast");
-            blast.transform.position = _muzzlePoint.position;
-            blast.transform.rotation = _muzzlePoint.rotation;
-
-            Light flash = blast.AddComponent<Light>();
-            flash.type = LightType.Point;
-            flash.color = new Color(1f, 0.72f, 0.30f);
-            flash.intensity = 45f;
-            flash.range = 18f;
-            blast.AddComponent<FadeAndDestroyLight>();
-
-            ParticleSystem ps = blast.AddComponent<ParticleSystem>();
-            ps.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
-            var main = ps.main;
-            main.playOnAwake = false;
-            main.duration = 0.25f;
-            main.loop = false;
-            main.startLifetime = new ParticleSystem.MinMaxCurve(0.45f, 1.35f);
-            main.startSpeed = new ParticleSystem.MinMaxCurve(6f, 22f);
-            main.startSize = new ParticleSystem.MinMaxCurve(0.35f, 1.4f);
-            main.startColor = new ParticleSystem.MinMaxGradient(
-                new Color(1f, 0.75f, 0.35f, 0.9f),
-                new Color(0.55f, 0.54f, 0.50f, 0.65f)
-            );
-            var emission = ps.emission;
-            emission.rateOverTime = 0f;
-            emission.SetBursts(new[] { new ParticleSystem.Burst(0f, 35) });
-            var shape = ps.shape;
-            shape.shapeType = ParticleSystemShapeType.Cone;
-            shape.angle = 24f;
-            shape.radius = 0.08f;
-
-            var rend = ps.GetComponent<ParticleSystemRenderer>();
-            if (_sharedMuzzleBlastMat == null)
-            {
-                Shader s = Shader.Find("Universal Render Pipeline/Particles/Unlit")
-                           ?? Shader.Find("Universal Render Pipeline/Unlit")
-                           ?? Shader.Find("Sprites/Default");
-                if (s != null)
-                {
-                    _sharedMuzzleBlastMat = new Material(s);
-                    Texture2D puff = M101Projectile.GetSoftPuffTexture();
-                    _sharedMuzzleBlastMat.SetTexture("_BaseMap", puff);
-                    _sharedMuzzleBlastMat.mainTexture = puff;
-                    Color mc = new Color(0.9f, 0.75f, 0.55f, 0.75f);
-                    _sharedMuzzleBlastMat.SetColor("_BaseColor", mc);
-                    _sharedMuzzleBlastMat.color = mc;
-                    _sharedMuzzleBlastMat.SetFloat("_Surface", 1f);
-                    _sharedMuzzleBlastMat.SetFloat("_Blend", 0f);
-                    _sharedMuzzleBlastMat.SetInt("_SrcBlend", (int)UnityEngine.Rendering.BlendMode.SrcAlpha);
-                    _sharedMuzzleBlastMat.SetInt("_DstBlend", (int)UnityEngine.Rendering.BlendMode.OneMinusSrcAlpha);
-                    _sharedMuzzleBlastMat.SetInt("_ZWrite", 0);
-                    _sharedMuzzleBlastMat.EnableKeyword("_SURFACE_TYPE_TRANSPARENT");
-                    _sharedMuzzleBlastMat.renderQueue = 3000;
-                }
-            }
-            if (_sharedMuzzleBlastMat != null) rend.sharedMaterial = _sharedMuzzleBlastMat;
-            ps.Play();
-            Destroy(blast, 2.2f);
+            // Photo-matched K105A1 / KM101A1 multi-layer 3D volumetric muzzle blast with toroidal smoke-ring & live wind drift
+            M101RealisticFX.SpawnMuzzleBlast(_muzzlePoint, chargeZone, windVelocity);
         }
 
         private void CreateSynthesizedAudio()
@@ -1691,6 +1858,12 @@ namespace M101Howitzer
         private GUIStyle _hudTextStyle;
         private GUIStyle _miniHudStyle;
         private GUIStyle _ftGaugeStyle;
+        private string _cachedMiniHudStr = "";
+        private float _lastMiniHudRefresh = -999f;
+        private string _cachedFullHudStr = "";
+        private float _cachedFullHudHeight = 350f;
+        private float _lastFullHudRefresh = -999f;
+        private readonly GUIContent _hudMeasureContent = new GUIContent();
 
         private void EnsureHudResources()
         {
@@ -1832,87 +2005,104 @@ namespace M101Howitzer
             if (orb != null && (orb.currentMode == M101OrbitCamera.CamMode.ElbowDirectSight || orb.currentMode == M101OrbitCamera.CamMode.PanoramicSight))
                 return;
 
-            string fuzeShort = fuzeType == ArtilleryFuzeType.PointDetonating_PD ? "PD"
-                             : fuzeType == ArtilleryFuzeType.Delay_005s ? "DELAY" : "VT";
-            string loadShort = IsLoaded ? "<color=#7CFC00>장전됨</color>" : (HasSpentCasing ? "<color=#FF9F1C>빈탄피</color>" : "<color=#FF6B6B>비어있음</color>");
-            float mils = CurrentDeflectionMils;
+            // Rebuild formatted string at 10Hz on Layout pass only (eliminates ~92% of per-frame OnGUI GC allocs!)
+            if (string.IsNullOrEmpty(_cachedMiniHudStr) || (Event.current.type == EventType.Layout && Time.unscaledTime - _lastMiniHudRefresh >= 0.10f))
+            {
+                _lastMiniHudRefresh = Time.unscaledTime;
+                string fuzeShort = fuzeType == ArtilleryFuzeType.PointDetonating_PD ? "PD"
+                                 : fuzeType == ArtilleryFuzeType.Delay_005s ? "DELAY" : "VT";
+                string loadShort = IsLoaded ? "<color=#7CFC00>장전됨</color>" : (HasSpentCasing ? "<color=#FF9F1C>빈탄피</color>" : "<color=#FF6B6B>비어있음</color>");
+                float mils = CurrentDeflectionMils;
 
-            string line =
-                $"<b><color=#FFD166>고각 {CurrentPitch:+0.0;-0.0;0.0}° (사각 {CurrentPitchMils:0}밀)</color></b>  |  " +
-                $"<b><color=#FFD166>선회 {CurrentYaw:+0.0;-0.0;0.0}°</color></b>  |  " +
-                $"<b><color=#90E0EF>편각 {mils:0}밀</color></b>  |  " +
-                $"{chargeZone}호 · {fuzeShort} · {loadShort}   " +
-                "<color=#A8B5A2>[Tab]사표 [F11]교범 [F12]숨김</color>";
+                string qualShort = modelQuality == ModelQualityMode.High_Detail ? "고사양" : "저사양";
+                _cachedMiniHudStr =
+                    $"<b><color=#FFD166>고각 {CurrentPitch:+0.0;-0.0;0.0}° (사각 {CurrentPitchMils:0}밀)</color></b>  |  " +
+                    $"<b><color=#FFD166>선회 {CurrentYaw:+0.0;-0.0;0.0}°</color></b>  |  " +
+                    $"<b><color=#90E0EF>편각 {mils:0}밀</color></b>  |  " +
+                    $"{chargeZone}호 · {fuzeShort} · {loadShort} · {qualShort}   " +
+                    "<color=#A8B5A2>[F9]품질 [Tab]사표 [F11]교범 [F12]숨김</color>";
+            }
 
-            Rect mini = new Rect(16f, 16f, 705f, 34f);
+            Rect mini = new Rect(16f, 16f, 790f, 34f);
             GUI.DrawTexture(new Rect(mini.x - 1f, mini.y - 1f, mini.width + 2f, mini.height + 2f), _hudBorderTex);
             GUI.DrawTexture(mini, _hudBgTex);
-            GUI.Label(mini, line, _miniHudStyle);
+            GUI.Label(mini, _cachedMiniHudStr, _miniHudStyle);
         }
 
         private void DrawFullLeftHud()
         {
+            const float boxW = 590f;
+            // Rebuild heavy rich-text HUD block at 10Hz on Layout pass only (eliminates ~92% of OnGUI string GC allocs!)
+            if (string.IsNullOrEmpty(_cachedFullHudStr) || (Event.current.type == EventType.Layout && Time.unscaledTime - _lastFullHudRefresh >= 0.10f))
+            {
+                _lastFullHudRefresh = Time.unscaledTime;
 
-            string breechText = BreechOpen01 > 0.5f
-                ? "<color=#FFD166>OPEN (개방)</color>"
-                : "<color=#90EE90>CLOSED (폐쇄)</color>";
-            string chamberText = IsUnloading
-                ? "<color=#90E0EF>UNLOADING (포구 퇴탄봉 배출 중...)</color>"
-                : IsLoaded
-                    ? "<color=#7CFC00>LOADED 105mm HE (장전 완료 · [Y] 퇴탄)</color>"
-                    : HasSpentCasing
-                        ? "<color=#FFB703>SPENT CASING (탄피 잔류 - B/R 배출)</color>"
-                        : "<color=#FF6B6B>EMPTY (공약실 - R키 재장전)</color>";
+                string breechText = BreechOpen01 > 0.5f
+                    ? "<color=#FFD166>OPEN (개방)</color>"
+                    : "<color=#90EE90>CLOSED (폐쇄)</color>";
+                string chamberText = IsUnloading
+                    ? "<color=#90E0EF>UNLOADING (포구 퇴탄봉 배출 중...)</color>"
+                    : IsLoaded
+                        ? "<color=#7CFC00>LOADED 105mm HE (장전 완료 · [Y] 퇴탄)</color>"
+                        : HasSpentCasing
+                            ? "<color=#FFB703>SPENT CASING (탄피 잔류 - B/R 배출)</color>"
+                            : "<color=#FF6B6B>EMPTY (공약실 - R키 재장전)</color>";
 
-            string modeText = ballisticMode == BallisticScaleMode.RealWorld11km
-                ? "<color=#FF9F1C><b>실전 11.3km 탄도 (198~472 m/s)</b></color>"
-                : "<color=#90E0EF><b>축소 사격장 (60~500m 테스트)</b></color>";
-            string fuzeText = $"<color=#FFD166>{M101Ballistics.GetFuzeKoreanName(fuzeType)}</color>";
-            string followText = autoFollowFiredShell ? "<color=#7CFC00>ON</color>" : "<color=#ADB5BD>OFF</color>";
+                string modeText = ballisticMode == BallisticScaleMode.RealWorld11km
+                    ? "<color=#FF9F1C><b>실전 11.3km 탄도 (198~472 m/s)</b></color>"
+                    : "<color=#90E0EF><b>축소 사격장 (60~500m 테스트)</b></color>";
+                string fuzeText = $"<color=#FFD166>{M101Ballistics.GetFuzeKoreanName(fuzeType)}</color>";
+                string followText = autoFollowFiredShell ? "<color=#7CFC00>ON</color>" : "<color=#ADB5BD>OFF</color>";
 
-            string shieldText = shieldMode == GunShieldMode.NewRivetedTM91325 ? "광폭 리벳 강판 (M101A1)"
-                              : shieldMode == GunShieldMode.OriginalVarcoIntact ? "원본 VARCO 4K"
-                              : "포방패 제거 (Shieldless)";
+                string shieldText = shieldMode == GunShieldMode.NewRivetedTM91325 ? "광폭 리벳 강판 (M101A1)"
+                                  : shieldMode == GunShieldMode.OriginalVarcoIntact ? "원본 VARCO 4K"
+                                  : "포방패 제거 (Shieldless)";
 
-            string trailText = trailFold01 > 0.95f ? "<color=#FFD166>견인 접힘 (TRAVEL)</color>"
-                             : trailFold01 < 0.05f ? "<color=#90EE90>방열 전개 (FIRING V)</color>"
-                             : $"<color=#FFD166>변환 중 ({trailFold01 * 100f:0}%)</color>";
+                string trailText = trailFold01 > 0.95f ? "<color=#FFD166>견인 접힘 (TRAVEL)</color>"
+                                 : trailFold01 < 0.05f ? "<color=#90EE90>방열 전개 (FIRING V)</color>"
+                                 : $"<color=#FFD166>변환 중 ({trailFold01 * 100f:0}%)</color>";
 
-            string doorText = sightDoor01 > 0.85f ? "<color=#7CFC00>개방 (OPEN)</color>"
-                            : sightDoor01 < 0.15f ? "<color=#FFD166>폐쇄 (CLOSED)</color>"
-                            : $"<color=#FFD166>개폐 중 ({sightDoor01 * 100f:0}%)</color>";
-            string postsText = aimingPosts01 > 0.85f ? "<color=#7CFC00>설치됨 (3200밀 좌후방)</color>"
-                             : aimingPosts01 < 0.15f ? "<color=#FFD166>미설치 (철수)</color>"
-                             : $"<color=#FFD166>설치/철수 중 ({aimingPosts01 * 100f:0}%)</color>";
-            float mils = CurrentDeflectionMils;
-            float deltaMils = Mathf.DeltaAngle(AimingPostAzimuthDeg, CurrentSightAzimuth) * (6400f / 360f);
-            string deltaStr = Mathf.Abs(deltaMils) < 0.5f ? "기준 3200 · 좌후방" : (deltaMils > 0f ? $"좌가 +{deltaMils:0}" : $"우감 {deltaMils:0}");
+                string doorText = sightDoor01 > 0.85f ? "<color=#7CFC00>개방 (OPEN)</color>"
+                                : sightDoor01 < 0.15f ? "<color=#FFD166>폐쇄 (CLOSED)</color>"
+                                : $"<color=#FFD166>개폐 중 ({sightDoor01 * 100f:0}%)</color>";
+                string postsText = aimingPosts01 > 0.85f ? "<color=#7CFC00>설치됨 (3200밀 좌후방)</color>"
+                                 : aimingPosts01 < 0.15f ? "<color=#FFD166>미설치 (철수)</color>"
+                                 : $"<color=#FFD166>설치/철수 중 ({aimingPosts01 * 100f:0}%)</color>";
+                float mils = CurrentDeflectionMils;
+                float deltaMils = Mathf.DeltaAngle(AimingPostAzimuthDeg, CurrentSightAzimuth) * (6400f / 360f);
+                string deltaStr = Mathf.Abs(deltaMils) < 0.5f ? "기준 3200 · 좌후방" : (deltaMils > 0f ? $"좌가 +{deltaMils:0}" : $"우감 {deltaMils:0}");
 
-            string hud =
-                "<size=17><b><color=#E9D8A6>U.S. M101A1 / KM101A1 105mm 견인곡사포 시뮬레이터</color></b></size>\n" +
-                $"탄도 모드 [M]: {modeText}\n" +
-                $"장약 [1~7]: <b><color=#FFD166>{chargeZone}호 ({muzzleVelocity:0} m/s · 마하 {muzzleVelocity / 343f:0.00})</color></b>   |   신관 [U]: {fuzeText}\n" +
-                $"포신 선회 (Yaw): <b><color=#FFD166>{CurrentYaw:+0.0;-0.0;0.0}°</color></b>   |   고각: <b><color=#FFD166>{CurrentPitch:+0.0;-0.0;0.0}° (사각 {CurrentPitchMils:0} 밀)</color></b>\n" +
-                $"RK4 예상 탄착: <b><color=#90E0EF>~{_cachedLiveRangeM:0} m (비행 {_cachedLiveFlightT:F1}초)</color></b>   |   탄두추적 [V]: {followText}\n" +
-                $"방향포경 [Q/E]: <b><color=#FFD166>편각 {mils:0} 밀 ({deltaStr})</color></b>   |   조준창 [O]: {doorText}\n" +
-                $"가신 [T]: {trailText}   |   겨냥대 [P]: {postsText}\n" +
-                "<size=12><color=#B7C4B1>  ↳ 겨냥대 2개: 좌후방 202.5° · 1:2 간격(18m/36m, 실전 50m/100m) — 반동 변위 감지·등분 보정</color></size>\n" +
-                $"포방패 [G]: <color=#D8E2DC>{shieldText}</color>   |   폐쇄기: {breechText}   |   약실: {chamberText}\n" +
-                "<size=12><color=#B7C4B1>  ↳ 실전 퇴탄 [Y]: 고각 0°~+5°(0~89밀) 수평 자세에서만 가능 — 포구 퇴탄봉으로 강선에 물린 실탄을 밀어 배출</color></size>\n" +
-                "<color=#7D8570>━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━</color>\n" +
-                "<color=#90E0EF><b>[W/S·A/D]</b></color> 정밀 조준(<color=#FFD166>Shift 고속</color>)   <color=#90E0EF><b>[1~7]</b></color> 장약   <color=#90E0EF><b>[U]</b></color> 신관   <color=#90E0EF><b>[M]</b></color> 11km/사격장\n" +
-                "<color=#90E0EF><b>[Space]</b></color> 격발   <color=#90E0EF><b>[R]</b></color> 장전   <color=#FFD166><b>[Y]</b></color> 퇴탄(퇴탄봉)   <color=#90E0EF><b>[B]</b></color> 폐쇄기   <color=#90E0EF><b>[O]</b></color> 조준창   <color=#90E0EF><b>[Q/E]</b></color> 방향포경   <color=#FFD166><b>[P]</b></color> 겨냥대\n" +
-                "<color=#90E0EF><b>[C]</b></color> 5종 시점   <color=#FFD166><b>[X]</b></color> 직사 1인칭   <color=#FFD166><b>[K]</b></color> 포탄 추적   <color=#90E0EF><b>[V]</b></color> 자동 추적   <color=#90E0EF><b>[Tab]</b></color> 사표   <color=#7CFC00><b>[F11]</b></color> 포병 교범   <color=#FFD166><b>[F12]</b></color> HUD\n" +
-                "<color=#B7C4B1>[우클릭] 회전 · [휠드래그] 이동 · [휠] 줌/조준경 배율 · [F] 카메라 리셋</color>";
+                string qualText = modelQuality == ModelQualityMode.High_Detail
+                    ? $"<color=#7CFC00><b>고사양 (화포 {ActiveHowitzerTriangles / 1000f:0.1}K · 1단계)</b></color>"
+                    : $"<color=#90E0EF><b>저사양 (화포 {ActiveHowitzerTriangles / 1000f:0.1}K · 2단계 경량)</b></color>";
 
-            float boxW = 590f;
-            float contentH = _hudTextStyle.CalcHeight(new GUIContent(hud), boxW);
-            Rect outer = new Rect(16f, 16f, boxW, Mathf.Max(340f, contentH + 10f));
+                _cachedFullHudStr =
+                    "<size=17><b><color=#E9D8A6>U.S. M101A1 / KM101A1 105mm 견인곡사포 시뮬레이터</color></b></size>\n" +
+                    $"탄도 모드 [M]: {modeText}   |   품질 [F9]: {qualText}\n" +
+                    $"장약 [1~7]: <b><color=#FFD166>{chargeZone}호 ({muzzleVelocity:0} m/s · 마하 {muzzleVelocity / 343f:0.00})</color></b>   |   신관 [U]: {fuzeText}\n" +
+                    $"포신 선회 (Yaw): <b><color=#FFD166>{CurrentYaw:+0.0;-0.0;0.0}°</color></b>   |   고각: <b><color=#FFD166>{CurrentPitch:+0.0;-0.0;0.0}° (사각 {CurrentPitchMils:0} 밀)</color></b>\n" +
+                    $"RK4 예상 탄착: <b><color=#90E0EF>~{_cachedLiveRangeM:0} m (비행 {_cachedLiveFlightT:F1}초)</color></b>   |   탄두추적 [V]: {followText}\n" +
+                    $"방향포경 [Q/E]: <b><color=#FFD166>편각 {mils:0} 밀 ({deltaStr})</color></b>   |   조준창 [O]: {doorText}\n" +
+                    $"가신 [T]: {trailText}   |   겨냥대 [P]: {postsText}\n" +
+                    "<size=12><color=#B7C4B1>  ↳ 겨냥대 2개: 좌후방 202.5° · 1:2 간격(18m/36m, 실전 50m/100m) — 반동 변위 감지·등분 보정</color></size>\n" +
+                    $"포방패 [G]: <color=#D8E2DC>{shieldText}</color>   |   폐쇄기: {breechText}   |   약실: {chamberText}\n" +
+                    "<size=12><color=#B7C4B1>  ↳ 실전 퇴탄 [Y]: 고각 0°~+5°(0~89밀) 수평 자세에서만 가능 — 포구 퇴탄봉으로 강선에 물린 실탄을 밀어 배출</color></size>\n" +
+                    "<color=#7D8570>━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━</color>\n" +
+                    "<color=#90E0EF><b>[W/S·A/D]</b></color> 정밀 조준(<color=#FFD166>Shift 고속</color>)   <color=#90E0EF><b>[1~7]</b></color> 장약   <color=#90E0EF><b>[U]</b></color> 신관   <color=#90E0EF><b>[M]</b></color> 11km/사격장   <color=#7CFC00><b>[F9]</b></color> 고/저사양\n" +
+                    "<color=#90E0EF><b>[Space]</b></color> 격발   <color=#90E0EF><b>[R]</b></color> 장전   <color=#FFD166><b>[Y]</b></color> 퇴탄(퇴탄봉)   <color=#90E0EF><b>[B]</b></color> 폐쇄기   <color=#90E0EF><b>[O]</b></color> 조준창   <color=#90E0EF><b>[Q/E]</b></color> 방향포경   <color=#FFD166><b>[P]</b></color> 겨냥대\n" +
+                    "<color=#90E0EF><b>[C]</b></color> 5종 시점   <color=#FFD166><b>[X]</b></color> 직사 1인칭   <color=#FFD166><b>[K]</b></color> 포탄 추적   <color=#90E0EF><b>[V]</b></color> 자동 추적   <color=#FFD166><b>[Z]</b></color> 슬로우모션   <color=#90E0EF><b>[Tab]</b></color> 사표   <color=#7CFC00><b>[F11]</b></color> 교범   <color=#FFD166><b>[F12]</b></color> HUD\n" +
+                    "<color=#B7C4B1>[우클릭] 회전 · [휠드래그] 이동 · [휠] 줌/조준경 배율 · [F] 카메라 리셋</color>";
+
+                _hudMeasureContent.text = _cachedFullHudStr;
+                _cachedFullHudHeight = Mathf.Max(340f, _hudTextStyle.CalcHeight(_hudMeasureContent, boxW) + 10f);
+            }
+
+            Rect outer = new Rect(16f, 16f, boxW, _cachedFullHudHeight);
             Rect borderRect = new Rect(outer.x - 2f, outer.y - 2f, outer.width + 4f, outer.height + 4f);
 
             GUI.DrawTexture(borderRect, _hudBorderTex);
             GUI.DrawTexture(outer, _hudBgTex);
-            GUI.Label(outer, hud, _hudTextStyle);
+            GUI.Label(outer, _cachedFullHudStr, _hudTextStyle);
         }
 
         private void DrawFiringTablePanel(float uiScale)

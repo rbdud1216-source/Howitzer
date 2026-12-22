@@ -44,6 +44,7 @@ namespace M101Howitzer
         public float MaxAltitude { get; private set; }
         public Vector3 LaunchOrigin { get; private set; }
         public bool HasDetonated { get; private set; }
+        public float PhysicalSpinRpm { get; private set; }
 
         private Vector3 _wind;
         private BallisticScaleMode _scaleMode = BallisticScaleMode.CompactRange;
@@ -54,6 +55,7 @@ namespace M101Howitzer
         private Collider _directHitCollider;
         private bool _isDelayInternal;
         private int _shellLayerMask;
+        private float _spinAngleDeg;
 
         // Sub-frame physics-to-render interpolation state (eliminates 50Hz vs 144Hz stutter!)
         private Vector3 _prevPhysicsPos;
@@ -95,6 +97,11 @@ namespace M101Howitzer
             _prevPhysicsRot = transform.rotation;
             _currPhysicsRot = transform.rotation;
 
+            // Real M2A1 105mm right-hand rifling: 1 full turn per 20 calibers (2.10 m) -> 5,657..13,486 RPM!
+            PhysicalSpinRpm = (initialVelocity.magnitude / 2.10f) * 60f;
+            _spinAngleDeg = 0f;
+            M101RealisticFX.SpawnDrivingBandSparks(transform);
+
             ActiveTrackedShell = this;
             Destroy(gameObject, 105f);
         }
@@ -106,7 +113,18 @@ namespace M101Howitzer
             // Silky-smooth sub-frame render interpolation between FixedUpdate physics ticks (60/120/144Hz!)
             float alpha = Mathf.Clamp01((Time.time - Time.fixedTime) / Mathf.Max(0.0001f, Time.fixedDeltaTime));
             transform.position = Vector3.Lerp(_prevPhysicsPos, _currPhysicsPos, alpha);
-            transform.rotation = Quaternion.Slerp(_prevPhysicsRot, _currPhysicsRot, alpha);
+
+            // Axial right-hand clockwise gyroscopic spin (viewed from rear toward nose = negative roll around Unity +Z):
+            // - In slow-motion (<0.5x): spins at crisp ~1.2..2.6 rev/real-sec so every 36-groove rifling flute is razor-clear!
+            // - At normal 1x speed: capped <= 8.5 rev/s to avoid 60FPS stroboscopic backward wagon-wheel aliasing!
+            float speedNorm = Mathf.InverseLerp(180f, 480f, Velocity.magnitude);
+            float visualRps = Time.timeScale < 0.5f
+                ? Mathf.Lerp(11f, 22f, speedNorm)   // Multiplied by 0.12x dt -> 1.3..2.64 real-time rev/sec!
+                : Mathf.Lerp(4.5f, 8.5f, speedNorm);
+            _spinAngleDeg = (_spinAngleDeg + visualRps * 360f * Time.deltaTime) % 360f;
+
+            Quaternion flightRot = Quaternion.Slerp(_prevPhysicsRot, _currPhysicsRot, alpha);
+            transform.rotation = flightRot * Quaternion.AngleAxis(-_spinAngleDeg, Vector3.forward);
         }
 
         private void FixedUpdate()
@@ -115,6 +133,8 @@ namespace M101Howitzer
 
             float dt = Time.fixedDeltaTime;
             ElapsedFlightTime += dt;
+            // Realistic exterior ballistics spin-rate decay (~0.8%/sec — gyroscopic spin persists almost all the way to impact!)
+            PhysicalSpinRpm *= Mathf.Exp(-0.008f * dt);
 
             // Handle Delay Fuze (0.05s penetration through roof/wall/soil before internal detonation!)
             if (_delayArmed)
@@ -357,101 +377,23 @@ namespace M101Howitzer
             });
 
             // 4. Multi-stage 105mm Explosion FX + Crater + Speed-of-Sound Delayed Thunder!
-            SpawnMultiStage105mmBlast(pos, surfaceNormal, scaleMul, isAirburst, isDelayInternal);
+            SpawnMultiStage105mmBlast(pos, surfaceNormal, scaleMul, isAirburst, isDelayInternal, _wind);
 
             if (ActiveTrackedShell == this) ActiveTrackedShell = null;
             Destroy(gameObject);
         }
 
-        private static void SpawnMultiStage105mmBlast(Vector3 pos, Vector3 normal, float scaleMul, bool isAirburst, bool isDelayInternal)
+        private static void SpawnMultiStage105mmBlast(Vector3 pos, Vector3 normal, float scaleMul, bool isAirburst, bool isDelayInternal, Vector3 wind)
         {
-            GameObject fxRoot = new GameObject("M101_105mm_DetonationFX");
-            fxRoot.transform.position = pos;
+            // Photo-matched K105A1 / KM101A1 3D volumetric HE detonation with toroidal rollover, buoyancy & altitude wind shear!
+            M101RealisticFX.SpawnHEDetonation(pos, normal, scaleMul, isAirburst, isDelayInternal, wind);
 
-            // A. Blinding Flash Light
-            Light flash = fxRoot.AddComponent<Light>();
-            flash.type = LightType.Point;
-            flash.color = new Color(1f, 0.72f, 0.30f);
-            flash.intensity = 140f * scaleMul;
-            flash.range = 65f * scaleMul;
-            fxRoot.AddComponent<FadeAndDestroyLight>();
-
-            // B. Stage 1 Fireball Burst (stopped before setting duration -> 100% Unity 6 clean!)
-            ParticleSystem firePs = fxRoot.AddComponent<ParticleSystem>();
-            firePs.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
-            var fMain = firePs.main;
-            fMain.playOnAwake = false;
-            fMain.duration = 0.5f;
-            fMain.loop = false;
-            fMain.startLifetime = new ParticleSystem.MinMaxCurve(0.45f, 1.35f);
-            fMain.startSpeed = new ParticleSystem.MinMaxCurve(6f * scaleMul, 24f * scaleMul);
-            fMain.startSize = new ParticleSystem.MinMaxCurve(1.8f * scaleMul, 5.2f * scaleMul);
-            fMain.gravityModifier = 0.15f;
-            fMain.startColor = new ParticleSystem.MinMaxGradient(
-                new Color(1f, 0.82f, 0.32f, 0.96f),
-                new Color(0.95f, 0.34f, 0.08f, 0.90f));
-            var fEm = firePs.emission;
-            fEm.rateOverTime = 0f;
-            fEm.SetBursts(new[] { new ParticleSystem.Burst(0f, 55) });
-            var fSh = firePs.shape;
-            fSh.shapeType = isAirburst ? ParticleSystemShapeType.Sphere : ParticleSystemShapeType.Hemisphere;
-            fSh.radius = 0.9f * scaleMul;
-            ApplyParticleMaterial(firePs, new Color(1f, 0.62f, 0.22f, 0.92f));
-            firePs.Play();
-
-            // C. Stage 2 Towering 25-35m Dark Dirt & Smoke Plume
-            GameObject plumeObj = new GameObject("Dirt_Smoke_Plume");
-            plumeObj.transform.SetParent(fxRoot.transform, false);
-            plumeObj.transform.localPosition = Vector3.up * 0.2f;
-            ParticleSystem plumePs = plumeObj.AddComponent<ParticleSystem>();
-            plumePs.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
-            var pMain = plumePs.main;
-            pMain.playOnAwake = false;
-            pMain.duration = 0.8f;
-            pMain.loop = false;
-            pMain.startLifetime = new ParticleSystem.MinMaxCurve(2.4f, 5.2f);
-            pMain.startSpeed = new ParticleSystem.MinMaxCurve(10f * scaleMul, (isDelayInternal ? 34f : 26f) * scaleMul);
-            pMain.startSize = new ParticleSystem.MinMaxCurve(2.2f * scaleMul, 6.8f * scaleMul);
-            pMain.gravityModifier = isAirburst ? 0.12f : 0.75f;
-            pMain.startColor = new ParticleSystem.MinMaxGradient(
-                new Color(0.24f, 0.20f, 0.16f, 0.88f),
-                new Color(0.38f, 0.34f, 0.28f, 0.72f));
-            var pEm = plumePs.emission;
-            pEm.rateOverTime = 0f;
-            pEm.SetBursts(new[] { new ParticleSystem.Burst(0.03f, 70) });
-            var pSh = plumePs.shape;
-            pSh.shapeType = isAirburst ? ParticleSystemShapeType.Sphere : ParticleSystemShapeType.Cone;
-            pSh.angle = isDelayInternal ? 18f : 32f;
-            pSh.radius = 1.2f * scaleMul;
-            ApplyParticleMaterial(plumePs, new Color(0.26f, 0.23f, 0.19f, 0.82f));
-            plumePs.Play();
-
-            // D. Stage 3 Expanding Ground/Air Shockwave Ring (reuses static shared URP material + MaterialPropertyBlock -> ZERO leak!)
-            GameObject ringObj = GameObject.CreatePrimitive(PrimitiveType.Cylinder);
-            ringObj.name = "Blast_Shockwave_Ring";
-            ringObj.transform.position = pos + Vector3.up * 0.25f;
-            ringObj.transform.localScale = new Vector3(1f, 0.08f, 1f);
-            Destroy(ringObj.GetComponent<Collider>());
-            Material shockMat = GetSharedShockRingMaterial();
-            if (shockMat != null)
-            {
-                ringObj.GetComponent<Renderer>().sharedMaterial = shockMat;
-            }
-            M101ShockwaveRing ringAnim = ringObj.AddComponent<M101ShockwaveRing>();
-            ringAnim.maxRadius = 26f * scaleMul;
-            ringAnim.duration = 0.42f;
-
-            // E. Permanent Scorched Blast Crater on Ground (for PD & Delay impacts)
-            if (!isAirburst && pos.y < 1.5f)
-            {
-                SpawnBlastCrater(pos, scaleMul * (isDelayInternal ? 1.35f : 1.0f));
-            }
-
-            // F. Speed-of-Sound (343 m/s) Delayed 105mm Impact Thunder + Camera Shake!
-            M101DelayedThunder thunder = fxRoot.AddComponent<M101DelayedThunder>();
+            // Speed-of-Sound (343 m/s) Delayed 105mm Impact Thunder + Camera Shake!
+            GameObject audioRoot = new GameObject("M101_105mm_ImpactThunder");
+            audioRoot.transform.position = pos;
+            M101DelayedThunder thunder = audioRoot.AddComponent<M101DelayedThunder>();
             thunder.Trigger(pos, scaleMul);
-
-            Destroy(fxRoot, 9.5f);
+            Destroy(audioRoot, 11f);
         }
 
         private static Material _sharedShockRingMat;

@@ -1,5 +1,7 @@
 using System.Collections.Generic;
 using UnityEngine;
+using UnityEngine.Rendering;
+using UnityEngine.Rendering.Universal;
 #if ENABLE_INPUT_SYSTEM
 using UnityEngine.InputSystem;
 #endif
@@ -44,8 +46,18 @@ namespace M101Howitzer
         public bool nightIlluminationM36 = false;  // [L] M36 Night Amber-Red Glass Etching Illumination
         public bool showRk4BallisticAssist = true; // [H] Toggle modern RK4 curve/pip vs pure historical glass reticle
 
+        [Header("Slow-Motion Inspection ([Z] Key)")]
+        public float slowMotionScale = 0.12f;
+        public bool IsSlowMotion { get; private set; }
+        private const float BaseFixedDeltaTime = 0.02f;
+
         private float _shellOrbitYaw = 18f;
         private float _shellOrbitPitch = 14f;
+        private float _impactOrbitYaw = 24f;
+        private float _impactOrbitPitch = 22f;
+        private float _impactCamDistance = 32f;
+        private Vector3 _impactFocusOffset = new Vector3(0f, 3.5f, 0f);
+        private float _lastObservedImpactTime = -999f;
         private Quaternion _shellSmoothedBasis = Quaternion.identity;
         private M101Projectile _lastTrackedShell;
         private CamMode _modeBeforeShell = CamMode.HeroOrbit;
@@ -65,6 +77,9 @@ namespace M101Howitzer
         private GUIStyle _reticleNumDayStyle;
         private GUIStyle _reticleNumNightStyle;
         private GUIStyle _scopeBtnStyle;
+        private string _cachedBannerStr = "";
+        private float _lastBannerRefresh = -999f;
+        private CamMode _lastBannerMode = (CamMode)(-1);
 
         // Cached Arsenal-Calibrated Ballistic Glass Stadia Table (exact drop angle in radians for each etched range bar)
         private struct EtchedRangeBar { public float rangeM; public float dropRad; public string label; }
@@ -143,11 +158,70 @@ namespace M101Howitzer
             Instance = this;
             _focusOffset = defaultFocusOffset;
             _cam = GetComponent<Camera>();
-            if (_cam != null) _cam.farClipPlane = 20000f;
+            if (_cam != null)
+            {
+                _cam.farClipPlane = 20000f;
+                _cam.allowHDR = true;
+                ConfigureUrpTaaAndExplosionBloom();
+            }
+        }
+
+        private void ConfigureUrpTaaAndExplosionBloom()
+        {
+            if (_cam == null) return;
+
+            // 1. Enable URP Temporal Anti-Aliasing (TAA) -> accumulates raymarched smoke samples across frames
+            //    for silky-smooth cloud edges while CAS sharpening keeps steel howitzer & optics razor-crisp!
+            UniversalAdditionalCameraData urpCam = _cam.GetUniversalAdditionalCameraData();
+            if (urpCam != null)
+            {
+                urpCam.renderPostProcessing = true;
+                urpCam.antialiasing = AntialiasingMode.TemporalAntiAliasing;
+                urpCam.antialiasingQuality = AntialiasingQuality.High;
+                urpCam.taaSettings.quality = TemporalAAQuality.High;
+                urpCam.taaSettings.baseBlendFactor = 0.87f;
+                urpCam.taaSettings.jitterScale = 1.0f;
+                urpCam.taaSettings.contrastAdaptiveSharpening = 0.18f;
+            }
+
+            // 2. Ensure a clean Global HDR Bloom Volume (threshold 1.15 -> ONLY fireball, sparks & muzzle flash glow!)
+            if (GameObject.Find("M101_ExplosionBloom_Volume") == null)
+            {
+                GameObject volGo = new GameObject("M101_ExplosionBloom_Volume");
+                Volume vol = volGo.AddComponent<Volume>();
+                vol.isGlobal = true;
+                vol.priority = 10f;
+                VolumeProfile profile = ScriptableObject.CreateInstance<VolumeProfile>();
+                Bloom bloom = profile.Add<Bloom>(true);
+                bloom.threshold.Override(1.15f);
+                bloom.intensity.Override(0.42f);
+                bloom.scatter.Override(0.68f);
+                bloom.highQualityFiltering.Override(true);
+                vol.sharedProfile = profile;
+            }
+        }
+
+        public void SetSlowMotion(bool enabled)
+        {
+            IsSlowMotion = enabled;
+            float scale = enabled ? Mathf.Clamp(slowMotionScale, 0.04f, 0.5f) : 1.0f;
+            Time.timeScale = scale;
+            Time.fixedDeltaTime = BaseFixedDeltaTime * scale;
+        }
+
+        public void ToggleSlowMotion()
+        {
+            SetSlowMotion(!IsSlowMotion);
+        }
+
+        private void OnDisable()
+        {
+            if (IsSlowMotion) SetSlowMotion(false);
         }
 
         private void OnDestroy()
         {
+            if (IsSlowMotion) SetSlowMotion(false);
             if (Instance == this) Instance = null;
         }
 
@@ -186,6 +260,10 @@ namespace M101Howitzer
                 {
                     ToggleShellFollowMode();
                 }
+                if (WasKeyPressed_Z())
+                {
+                    ToggleSlowMotion();
+                }
                 if (WasKeyPressed_F())
                 {
                     currentMode = CamMode.HeroOrbit;
@@ -199,6 +277,7 @@ namespace M101Howitzer
                 }
             }
 
+            float camDt = Time.unscaledDeltaTime;
             float targetFov = orbitFov;
 
             if (currentMode == CamMode.HeroOrbit)
@@ -209,14 +288,14 @@ namespace M101Howitzer
                 Vector3 desiredPos = focus - rot * Vector3.forward * distance;
                 desiredPos.y = Mathf.Max(0.22f, desiredPos.y);
 
-                transform.position = Vector3.Lerp(transform.position, desiredPos, Time.deltaTime * smoothSpeed);
+                transform.position = Vector3.Lerp(transform.position, desiredPos, camDt * smoothSpeed);
                 transform.LookAt(focus);
             }
             else if (currentMode == CamMode.BreechLoader && controller != null && controller.breechAnchor != null)
             {
                 Transform a = controller.breechAnchor;
                 Vector3 desiredPos = a.position + a.right * 0.55f - a.forward * 1.15f + Vector3.up * 0.35f;
-                transform.position = Vector3.Lerp(transform.position, desiredPos, Time.deltaTime * smoothSpeed);
+                transform.position = Vector3.Lerp(transform.position, desiredPos, camDt * smoothSpeed);
                 transform.LookAt(a.position + Vector3.up * 0.05f);
             }
             else if (currentMode == CamMode.PanoramicSight && controller != null)
@@ -231,8 +310,8 @@ namespace M101Howitzer
                     Vector3 eyePos = controller.panoramicOpticPoint != null
                         ? controller.panoramicOpticPoint.position + lookDir * 0.06f
                         : head.position + lookDir * 0.10f;
-                    transform.position = Vector3.Lerp(transform.position, eyePos, Time.deltaTime * 22f);
-                    transform.rotation = Quaternion.Slerp(transform.rotation, Quaternion.LookRotation(lookDir, gunUp), Time.deltaTime * 22f);
+                    transform.position = Vector3.Lerp(transform.position, eyePos, camDt * 22f);
+                    transform.rotation = Quaternion.Slerp(transform.rotation, Quaternion.LookRotation(lookDir, gunUp), camDt * 22f);
                 }
             }
             else if (currentMode == CamMode.ElbowDirectSight && controller != null)
@@ -270,8 +349,8 @@ namespace M101Howitzer
                 Vector3 boresightRight = Vector3.Cross(gunUp, boresightFwd).normalized;
                 Vector3 lookDir = Quaternion.AngleAxis(-sightPitch, boresightRight) * boresightFwd;
 
-                transform.position = Vector3.Lerp(transform.position, eyePos, Time.deltaTime * 26f);
-                transform.rotation = Quaternion.Slerp(transform.rotation, Quaternion.LookRotation(lookDir, gunUp), Time.deltaTime * 26f);
+                transform.position = Vector3.Lerp(transform.position, eyePos, camDt * 26f);
+                transform.rotation = Quaternion.Slerp(transform.rotation, Quaternion.LookRotation(lookDir, gunUp), camDt * 26f);
 
                 // Ensure arsenal-calibrated etched glass range bars match current Charge & Mode
                 EnsureEtchedGlassStadiaTable();
@@ -282,10 +361,10 @@ namespace M101Howitzer
             else if (currentMode == CamMode.ShellFollow)
             {
                 targetFov = shellCamFov;
-                HandleShellCamOrbitZoom();
                 M101Projectile shell = M101Projectile.ActiveTrackedShell;
                 if (shell != null && !shell.HasDetonated)
                 {
+                    HandleShellCamOrbitZoom();
                     Vector3 vDir = shell.Velocity.sqrMagnitude > 0.1f ? shell.Velocity.normalized : Vector3.forward;
                     Quaternion targetBasis = Quaternion.LookRotation(vDir, Vector3.up);
                     if (_lastTrackedShell != shell)
@@ -295,43 +374,64 @@ namespace M101Howitzer
                     }
                     else
                     {
-                        _shellSmoothedBasis = Quaternion.Slerp(_shellSmoothedBasis, targetBasis, Time.deltaTime * 10f);
+                        _shellSmoothedBasis = Quaternion.Slerp(_shellSmoothedBasis, targetBasis, camDt * 10f);
                     }
 
-                    // Zero-lag 1:1 lock onto 144Hz sub-frame interpolated shell position (ZERO rubber-banding even at 472 m/s!)
+                    // Zero-lag 1:1 lock onto 144Hz sub-frame interpolated shell position (even at 0.12x slow-mo close-up!)
                     Quaternion userOffset = Quaternion.Euler(_shellOrbitPitch, _shellOrbitYaw, 0f);
                     Vector3 offsetVec = _shellSmoothedBasis * (userOffset * (Vector3.back * shellCamDistance));
                     Vector3 desiredPos = shell.transform.position + offsetVec;
-                    desiredPos.y = Mathf.Max(0.45f, desiredPos.y);
+                    desiredPos.y = Mathf.Max(0.35f, desiredPos.y);
                     transform.position = desiredPos;
-                    transform.LookAt(shell.transform.position + (_shellSmoothedBasis * Vector3.forward) * 1.4f);
+                    // Focus tightly on the spinning copper driving band when zoomed in close!
+                    float lookAhead = Mathf.Lerp(0.14f, 1.35f, Mathf.InverseLerp(0.55f, 3.5f, shellCamDistance));
+                    transform.LookAt(shell.transform.position + (_shellSmoothedBasis * Vector3.forward) * lookAhead);
                 }
-                else if (Time.time - M101Projectile.LastImpactTime < 20f)
+                else if (M101Projectile.LastImpactTime > -100f)
                 {
-                    float ang = (Time.time - M101Projectile.LastImpactTime) * 0.25f;
-                    Vector3 impact = M101Projectile.LastImpactPoint;
-                    Vector3 desiredPos = impact + new Vector3(Mathf.Sin(ang) * 26f, 18f, -Mathf.Cos(ang) * 26f);
-                    transform.position = Vector3.Lerp(transform.position, desiredPos, Time.deltaTime * 6f);
-                    transform.LookAt(impact + Vector3.up * 2.5f);
+                    // Free 360-deg Orbit / Pan / Zoom at the impact site (just like orbiting the shell or howitzer!)
+                    if (!Mathf.Approximately(_lastObservedImpactTime, M101Projectile.LastImpactTime))
+                    {
+                        _lastObservedImpactTime = M101Projectile.LastImpactTime;
+                        _impactFocusOffset = new Vector3(0f, 3.5f, 0f);
+                        // Smoothly inherit current approach azimuth so detonation transition has zero sudden flip!
+                        Vector3 toImpact = M101Projectile.LastImpactPoint - transform.position;
+                        toImpact.y = 0f;
+                        if (toImpact.sqrMagnitude > 0.25f)
+                        {
+                            _impactOrbitYaw = Mathf.Atan2(toImpact.x, toImpact.z) * Mathf.Rad2Deg;
+                        }
+                        _impactOrbitPitch = 22f;
+                        _impactCamDistance = 32f;
+                    }
+
+                    HandleImpactOrbitPanZoom();
+                    Vector3 focus = M101Projectile.LastImpactPoint + _impactFocusOffset;
+                    Quaternion rot = Quaternion.Euler(_impactOrbitPitch, _impactOrbitYaw, 0f);
+                    Vector3 desiredPos = focus - rot * Vector3.forward * _impactCamDistance;
+                    desiredPos.y = Mathf.Max(M101Projectile.LastImpactPoint.y + 0.45f, desiredPos.y);
+
+                    transform.position = Vector3.Lerp(transform.position, desiredPos, camDt * 14f);
+                    transform.LookAt(focus);
                 }
                 else
                 {
                     Vector3 desiredPos = targetHowitzer.position - targetHowitzer.forward * 5.2f + Vector3.up * 2.8f + targetHowitzer.right * 1.1f;
-                    transform.position = Vector3.Lerp(transform.position, desiredPos, Time.deltaTime * 10f);
+                    transform.position = Vector3.Lerp(transform.position, desiredPos, camDt * 10f);
                     transform.LookAt(targetHowitzer.position + targetHowitzer.forward * 18f + Vector3.up * 1.4f);
                 }
             }
 
             if (_shakeTimer > 0f)
             {
-                _shakeTimer -= Time.deltaTime;
+                _shakeTimer -= camDt;
                 float amp = _shakeIntensity * Mathf.Clamp01(_shakeTimer / Mathf.Max(0.01f, _shakeDuration));
                 transform.position += Random.insideUnitSphere * amp;
             }
 
             if (_cam != null)
             {
-                _cam.fieldOfView = Mathf.Lerp(_cam.fieldOfView, targetFov, Time.deltaTime * 14f);
+                _cam.fieldOfView = Mathf.Lerp(_cam.fieldOfView, targetFov, camDt * 14f);
             }
         }
 
@@ -649,8 +749,19 @@ namespace M101Howitzer
 
         private void OnGUI()
         {
-            if (currentMode != CamMode.PanoramicSight && currentMode != CamMode.ElbowDirectSight && currentMode != CamMode.ShellFollow)
+            bool isOverlayMode = currentMode == CamMode.PanoramicSight || currentMode == CamMode.ElbowDirectSight || currentMode == CamMode.ShellFollow;
+            if (!isOverlayMode)
+            {
+                if (IsSlowMotion)
+                {
+                    EnsureReticleResources();
+                    if (GUI.Button(new Rect(Screen.width - 216f, 16f, 200f, 28f), "[Z] 슬로우모션: 0.12x ON", _scopeBtnStyle))
+                    {
+                        ToggleSlowMotion();
+                    }
+                }
                 return;
+            }
 
             EnsureReticleResources();
 
@@ -697,54 +808,74 @@ namespace M101Howitzer
                 }
             }
 
-            string banner;
-            if (currentMode == CamMode.PanoramicSight)
+            if (currentMode == CamMode.ShellFollow)
             {
-                float mils = controller != null ? controller.CurrentDeflectionMils : 3200f;
-                float deltaMils = controller != null ? Mathf.DeltaAngle(M101HowitzerController.AimingPostAzimuthDeg, controller.CurrentSightAzimuth) * (6400f / 360f) : 0f;
-                string larsTag = Mathf.Abs(deltaMils) < 0.5f ? "기준 3200 영점 (좌후방 겨냥대)" : (deltaMils > 0f ? $"좌가 +{deltaMils:0}밀" : $"우감 {deltaMils:0}밀");
-                float mag = 44f / Mathf.Max(5f, panoramicFov);
-                banner = $"<b><color=#FFD166>[M12A7 방향포경 ({mag:F1}x 원형 경통) — 좌후방 겨냥대 · 기준편각 3200밀 영점]</color></b>\n" +
-                         $"<color=#FFFFFF>장입 편각: <b>{mils:0} 밀</b> ({larsTag})  |  [Q/E] 편각장입(Shift 고속) · [A/D] 선회일치 · [L] 야간조명 · [휠] 배율 · [X] 직사 · [C/F] 복귀</color>";
-            }
-            else if (currentMode == CamMode.ElbowDirectSight)
-            {
-                bool isOpen = controller != null && controller.sightDoor01 > 0.65f;
-                float mag = 44f / Mathf.Max(5f, elbowDirectFov);
-                string rfStr = _crosshairRangeMeters > 0f ? $"{_crosshairRangeMeters:0}m" : "---";
-                string impStr = showRk4BallisticAssist
-                    ? (_hasPredictedImpact
-                        ? (_predictedHitsTarget
-                            ? $"<color=#7CFC00><b>표적 명중권! ({_predictedImpactDist:0}m · {_predictedImpactTime:F1}초)</b></color>"
-                            : $"<color=#FFD166>예상 탄착 {_predictedImpactDist:0}m ({_predictedImpactTime:F1}초)</color>")
-                        : "<color=#FF6B6B>사거리 밖 / 상공</color>")
-                    : "<color=#90E0EF>순수 광학 각인 모드 (눈금으로 직접 조준)</color>";
-
-                string unitNote = controller != null && controller.ballisticMode == BallisticScaleMode.RealWorld11km ? "눈금=×100m" : "눈금=m";
-                string doorStatus = isOpen
-                    ? $"<color=#FFFFFF>고각 {controller.CurrentPitch:+0.0;-0.0;0.0}° · {controller.chargeZone}호 장약({controller.muzzleVelocity:0}m/s · {unitNote}) | 중앙거리 {rfStr} | {impStr}</color>"
-                    : "<color=#FF6B6B>포방패 조준창 셔터가 닫혀 있습니다! → <b>[O] 키</b>를 눌러 셔터를 여세요!</color>";
-
-                banner = $"<b><color=#90E0EF>[M16A1D 직사 망원경 ({mag:F1}x 원형 광학 경통)]</color></b>  <color=#FFD166>([WASD] 정밀 · [Shift+WASD] 고속 · [1~7] 장약 · [L] 야간조명 · [H] 탄도보조 · [Space] 발사 · [X/F] 복귀)</color>\n{doorStatus}";
-            }
-            else
-            {
-                M101Projectile shell = M101Projectile.ActiveTrackedShell;
-                if (shell != null && !shell.HasDetonated)
+                if (GUI.Button(new Rect(Screen.width - 216f, 16f, 200f, 28f),
+                    IsSlowMotion ? "[Z] 슬로우모션: 0.12x ON" : "[Z] 슬로우모션: OFF (1.0x)", _scopeBtnStyle))
                 {
-                    float hDist = Vector2.Distance(new Vector2(shell.LaunchOrigin.x, shell.LaunchOrigin.z), new Vector2(shell.transform.position.x, shell.transform.position.z));
-                    float spd = shell.Velocity.magnitude;
-                    banner = $"<b><color=#FF9F1C>[105mm M1 HE 탄두 실시간 추적 (ShellCam)]</color></b>  <color=#90E0EF>([우클릭] 회전 · [휠] 줌 · [K/F] 복귀)</color>\n" +
-                             $"<color=#FFFFFF>비행: {shell.ElapsedFlightTime:F1}초  |  거리: {hDist:0} m  |  고도: {shell.transform.position.y:0} m  |  속도: {spd:0} m/s (마하 {spd / 343f:F2})</color>";
+                    ToggleSlowMotion();
+                    _lastBannerRefresh = -999f;
+                }
+            }
+
+            // Rebuild rich-text overlay banner at ~12Hz on Layout pass only (eliminates ~90% of OnGUI string GC allocs!)
+            bool needBanner = string.IsNullOrEmpty(_cachedBannerStr)
+                              || _lastBannerMode != currentMode
+                              || (Event.current.type == EventType.Layout && Time.unscaledTime - _lastBannerRefresh >= 0.08f);
+            if (needBanner)
+            {
+                _lastBannerRefresh = Time.unscaledTime;
+                _lastBannerMode = currentMode;
+
+                if (currentMode == CamMode.PanoramicSight)
+                {
+                    float mils = controller != null ? controller.CurrentDeflectionMils : 3200f;
+                    float deltaMils = controller != null ? Mathf.DeltaAngle(M101HowitzerController.AimingPostAzimuthDeg, controller.CurrentSightAzimuth) * (6400f / 360f) : 0f;
+                    string larsTag = Mathf.Abs(deltaMils) < 0.5f ? "기준 3200 영점 (좌후방 겨냥대)" : (deltaMils > 0f ? $"좌가 +{deltaMils:0}밀" : $"우감 {deltaMils:0}밀");
+                    float mag = 44f / Mathf.Max(5f, panoramicFov);
+                    _cachedBannerStr = $"<b><color=#FFD166>[M12A7 방향포경 ({mag:F1}x 원형 경통) — 좌후방 겨냥대 · 기준편각 3200밀 영점]</color></b>\n" +
+                                       $"<color=#FFFFFF>장입 편각: <b>{mils:0} 밀</b> ({larsTag})  |  [Q/E] 편각장입(Shift 고속) · [A/D] 선회일치 · [L] 야간조명 · [휠] 배율 · [X] 직사 · [C/F] 복귀</color>";
+                }
+                else if (currentMode == CamMode.ElbowDirectSight)
+                {
+                    bool isOpen = controller != null && controller.sightDoor01 > 0.65f;
+                    float mag = 44f / Mathf.Max(5f, elbowDirectFov);
+                    string rfStr = _crosshairRangeMeters > 0f ? $"{_crosshairRangeMeters:0}m" : "---";
+                    string impStr = showRk4BallisticAssist
+                        ? (_hasPredictedImpact
+                            ? (_predictedHitsTarget
+                                ? $"<color=#7CFC00><b>표적 명중권! ({_predictedImpactDist:0}m · {_predictedImpactTime:F1}초)</b></color>"
+                                : $"<color=#FFD166>예상 탄착 {_predictedImpactDist:0}m ({_predictedImpactTime:F1}초)</color>")
+                            : "<color=#FF6B6B>사거리 밖 / 상공</color>")
+                        : "<color=#90E0EF>순수 광학 각인 모드 (눈금으로 직접 조준)</color>";
+
+                    string unitNote = controller != null && controller.ballisticMode == BallisticScaleMode.RealWorld11km ? "눈금=×100m" : "눈금=m";
+                    string doorStatus = isOpen
+                        ? $"<color=#FFFFFF>고각 {controller.CurrentPitch:+0.0;-0.0;0.0}° · {controller.chargeZone}호 장약({controller.muzzleVelocity:0}m/s · {unitNote}) | 중앙거리 {rfStr} | {impStr}</color>"
+                        : "<color=#FF6B6B>포방패 조준창 셔터가 닫혀 있습니다! → <b>[O] 키</b>를 눌러 셔터를 여세요!</color>";
+
+                    _cachedBannerStr = $"<b><color=#90E0EF>[M16A1D 직사 망원경 ({mag:F1}x 원형 광학 경통)]</color></b>  <color=#FFD166>([WASD] 정밀 · [Shift+WASD] 고속 · [1~7] 장약 · [L] 야간조명 · [H] 탄도보조 · [Space] 발사 · [X/F] 복귀)</color>\n{doorStatus}";
                 }
                 else
                 {
-                    banner = $"<b><color=#FFD166>[포탄 추적 / 착탄 관측 시점 (ShellCam) — [Space] 발사 시 자동 추적 · [K / F] 포로 복귀]</color></b>\n" +
-                             $"<color=#FFFFFF>{M101Projectile.LastImpactSummary}</color>";
+                    M101Projectile shell = M101Projectile.ActiveTrackedShell;
+                    string slowTag = IsSlowMotion ? "<color=#7CFC00><b>ON (0.12x)</b></color>" : "<color=#ADB5BD>OFF (1.0x)</color>";
+                    if (shell != null && !shell.HasDetonated)
+                    {
+                        float hDist = Vector2.Distance(new Vector2(shell.LaunchOrigin.x, shell.LaunchOrigin.z), new Vector2(shell.transform.position.x, shell.transform.position.z));
+                        float spd = shell.Velocity.magnitude;
+                        _cachedBannerStr = $"<b><color=#FF9F1C>[105mm M1 HE 탄두 실시간 추적 (ShellCam)]</color></b>  <color=#90E0EF>([Z] 슬로우모션: {slowTag} · [우클릭] 회전 · [휠] 근접 줌 · [K/F] 복귀)</color>\n" +
+                                           $"<color=#FFFFFF>비행: {shell.ElapsedFlightTime:F2}초  |  거리: {hDist:0} m  |  고도: {shell.transform.position.y:0} m  |  속도: {spd:0} m/s (마하 {spd / 343f:F2})  |  <color=#FFD166>강선 우회전: {shell.PhysicalSpinRpm:N0} RPM</color></color>";
+                    }
+                    else
+                    {
+                        _cachedBannerStr = $"<b><color=#FFD166>[착탄 지점 자유 관측 (ShellCam)]</color></b>  <color=#90E0EF>([우클릭] 360° 회전 · [휠드래그] 이동 · [휠] 줌 · [Z] 슬로우모션: {slowTag} · [K/F] 포로 복귀)</color>\n" +
+                                           $"<color=#FFFFFF>{M101Projectile.LastImpactSummary}</color>";
+                    }
                 }
             }
 
-            GUI.Label(new Rect(cx - 520f, Screen.height - 54f, 1040f, 48f), banner, _opticLabelStyle);
+            GUI.Label(new Rect(cx - 520f, Screen.height - 54f, 1040f, 48f), _cachedBannerStr, _opticLabelStyle);
         }
 
         /// <summary>
@@ -975,7 +1106,7 @@ namespace M101Howitzer
                 if (Mathf.Abs(scrollY) > 0.001f)
                 {
                     float notches = Mathf.Abs(scrollY) > 10f ? (scrollY / 120f) : scrollY;
-                    shellCamDistance = Mathf.Clamp(shellCamDistance - notches * 0.55f, 1.2f, 18f);
+                    shellCamDistance = Mathf.Clamp(shellCamDistance - notches * 0.38f, 0.55f, 18f);
                 }
             }
 #else
@@ -987,7 +1118,59 @@ namespace M101Howitzer
             float scroll = Input.GetAxis("Mouse ScrollWheel");
             if (Mathf.Abs(scroll) > 0.001f)
             {
-                shellCamDistance = Mathf.Clamp(shellCamDistance - scroll * 4f, 1.2f, 18f);
+                shellCamDistance = Mathf.Clamp(shellCamDistance - scroll * 3.2f, 0.55f, 18f);
+            }
+#endif
+        }
+
+        private void HandleImpactOrbitPanZoom()
+        {
+#if ENABLE_INPUT_SYSTEM
+            var mouse = Mouse.current;
+            if (mouse != null)
+            {
+                Vector2 delta = mouse.delta.ReadValue();
+
+                if (mouse.rightButton.isPressed)
+                {
+                    _impactOrbitYaw += delta.x * orbitSensitivity;
+                    _impactOrbitPitch = Mathf.Clamp(_impactOrbitPitch - delta.y * orbitSensitivity, 2f, 84f);
+                }
+
+                if (mouse.middleButton.isPressed)
+                {
+                    float panScale = panSensitivity * Mathf.Max(4f, _impactCamDistance);
+                    _impactFocusOffset -= transform.right * (delta.x * panScale);
+                    _impactFocusOffset -= transform.up * (delta.y * panScale);
+                    _impactFocusOffset.y = Mathf.Clamp(_impactFocusOffset.y, 0.2f, 45f);
+                }
+
+                float scrollY = mouse.scroll.ReadValue().y;
+                if (Mathf.Abs(scrollY) > 0.001f)
+                {
+                    float notches = Mathf.Abs(scrollY) > 10f ? (scrollY / 120f) : scrollY;
+                    float step = Mathf.Max(1.2f, _impactCamDistance * 0.14f);
+                    _impactCamDistance = Mathf.Clamp(_impactCamDistance - notches * step, 3.0f, 140.0f);
+                }
+            }
+#else
+            if (Input.GetMouseButton(1))
+            {
+                _impactOrbitYaw += Input.GetAxis("Mouse X") * 5.0f;
+                _impactOrbitPitch = Mathf.Clamp(_impactOrbitPitch - Input.GetAxis("Mouse Y") * 5.0f, 2f, 84f);
+            }
+            if (Input.GetMouseButton(2))
+            {
+                float panScale = 0.08f * Mathf.Max(4f, _impactCamDistance);
+                _impactFocusOffset -= transform.right * (Input.GetAxis("Mouse X") * panScale);
+                _impactFocusOffset -= transform.up * (Input.GetAxis("Mouse Y") * panScale);
+                _impactFocusOffset.y = Mathf.Clamp(_impactFocusOffset.y, 0.2f, 45f);
+            }
+            float scroll = Input.GetAxis("Mouse ScrollWheel");
+            if (Mathf.Abs(scroll) > 0.001f)
+            {
+                float step = Mathf.Max(8f, _impactCamDistance * 1.1f);
+                _impactCamDistance = Mathf.Clamp(_impactCamDistance - scroll * step, 3.0f, 140.0f);
             }
 #endif
         }
@@ -1093,6 +1276,15 @@ namespace M101Howitzer
             return Keyboard.current != null && Keyboard.current.hKey.wasPressedThisFrame;
 #else
             return Input.GetKeyDown(KeyCode.H);
+#endif
+        }
+
+        private static bool WasKeyPressed_Z()
+        {
+#if ENABLE_INPUT_SYSTEM
+            return Keyboard.current != null && Keyboard.current.zKey.wasPressedThisFrame;
+#else
+            return Input.GetKeyDown(KeyCode.Z);
 #endif
         }
     }

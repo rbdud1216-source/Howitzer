@@ -12,6 +12,11 @@ ModelImporter:
   - first:
       type: UnityEngine:Material
       assembly: UnityEngine.CoreModule
+      name: Mat_Copper_Groove
+    second: {fileID: 2100000, guid: 0bddd7d626721244c8f398b84eba47e3, type: 2}
+  - first:
+      type: UnityEngine:Material
+      assembly: UnityEngine.CoreModule
       name: Mat_Machined_Brass
     second: {fileID: 2100000, guid: 189b62ccf6ebb8e42ba464edd72316f5, type: 2}
   - first:

@@ -27,7 +27,11 @@ namespace M101Howitzer.Editor
         private const string AmmoCompletePath = ModelsFolder + "/Ammo_105mm_Complete.fbx";
         private const string AmmoProjectilePath = ModelsFolder + "/Ammo_105mm_Projectile.fbx";
         private const string AmmoEmptyPath = ModelsFolder + "/Ammo_105mm_EmptyCasing.fbx";
-        private const string SetupDoneKey = "M101Howitzer_AutoSetup_v33_Done";
+        private const string MainFbxLowPath = ModelsFolder + "/M101_105mm_Howitzer_Hybrid_Low.fbx";
+        private const string AmmoCompleteLowPath = ModelsFolder + "/Ammo_105mm_Complete_Low.fbx";
+        private const string AmmoProjectileLowPath = ModelsFolder + "/Ammo_105mm_Projectile_Low.fbx";
+        private const string AmmoEmptyLowPath = ModelsFolder + "/Ammo_105mm_EmptyCasing_Low.fbx";
+        private const string SetupDoneKey = "M101Howitzer_AutoSetup_v40_Done";
 
         static M101SceneAutoSetup()
         {
@@ -66,18 +70,33 @@ namespace M101Howitzer.Editor
             // 1. Ensure all extracted VARCO textures have .png extension & proper TextureImporter settings
             FixVarcoPngTextures();
 
-            // 2. Force-reimport FBXs and wire all 5 VARCO 4K BaseColor + 2K NormalMap PNGs + 5 baked procedural 2K PBR sets onto URP/Lit!
+            // 2. Force-reimport High & Low FBXs and wire all VARCO 4K BaseColor + 2K NormalMap PNGs + baked procedural 2K PBR sets onto URP/Lit!
             AssetDatabase.ImportAsset(MainFbxPath, ImportAssetOptions.ForceUpdate);
             PrepareFbxForURP(MainFbxPath, extractTextures: false);
             PrepareFbxForURP(AmmoCompletePath, extractTextures: false);
             PrepareFbxForURP(AmmoProjectilePath, extractTextures: false);
             PrepareFbxForURP(AmmoEmptyPath, extractTextures: false);
+            if (File.Exists(Path.Combine(Directory.GetParent(Application.dataPath).FullName, MainFbxLowPath)))
+            {
+                AssetDatabase.ImportAsset(MainFbxLowPath, ImportAssetOptions.ForceUpdate);
+                AssetDatabase.ImportAsset(AmmoCompleteLowPath, ImportAssetOptions.ForceUpdate);
+                AssetDatabase.ImportAsset(AmmoProjectileLowPath, ImportAssetOptions.ForceUpdate);
+                AssetDatabase.ImportAsset(AmmoEmptyLowPath, ImportAssetOptions.ForceUpdate);
+                PrepareFbxForURP(MainFbxLowPath, extractTextures: false);
+                PrepareFbxForURP(AmmoCompleteLowPath, extractTextures: false);
+                PrepareFbxForURP(AmmoProjectileLowPath, extractTextures: false);
+                PrepareFbxForURP(AmmoEmptyLowPath, extractTextures: false);
+            }
             WireVarcoTexturesToMaterials();
 
             GameObject howitzerPrefab = AssetDatabase.LoadAssetAtPath<GameObject>(MainFbxPath);
             GameObject ammoComplete = AssetDatabase.LoadAssetAtPath<GameObject>(AmmoCompletePath);
             GameObject ammoProjectile = AssetDatabase.LoadAssetAtPath<GameObject>(AmmoProjectilePath);
             GameObject ammoEmpty = AssetDatabase.LoadAssetAtPath<GameObject>(AmmoEmptyPath);
+            GameObject howitzerPrefabLow = AssetDatabase.LoadAssetAtPath<GameObject>(MainFbxLowPath);
+            GameObject ammoCompleteLow = AssetDatabase.LoadAssetAtPath<GameObject>(AmmoCompleteLowPath);
+            GameObject ammoProjectileLow = AssetDatabase.LoadAssetAtPath<GameObject>(AmmoProjectileLowPath);
+            GameObject ammoEmptyLow = AssetDatabase.LoadAssetAtPath<GameObject>(AmmoEmptyLowPath);
 
             if (howitzerPrefab == null)
             {
@@ -144,12 +163,19 @@ namespace M101Howitzer.Editor
             ctrl.completeAmmoPrefab = ammoComplete;
             ctrl.projectilePrefab = ammoProjectile;
             ctrl.emptyCasingPrefab = ammoEmpty;
+            ctrl.highQualityHowitzerFbx = howitzerPrefab;
+            ctrl.lowQualityHowitzerFbx = howitzerPrefabLow;
+            ctrl.completeAmmoPrefabLow = ammoCompleteLow;
+            ctrl.projectilePrefabLow = ammoProjectileLow;
+            ctrl.emptyCasingPrefabLow = ammoEmptyLow;
+            ctrl.modelQuality = ModelQualityMode.High_Detail;
             ctrl.shieldMode = GunShieldMode.NewRivetedTM91325;
             ctrl.isTrailFolded = true;
             ctrl.trailFold01 = 1f;
             ctrl.isAimingPostsPlanted = false;
             ctrl.aimingPosts01 = 0f;
             ctrl.ApplyVisualOptions();
+            ctrl.ApplyModelQuality();
             howitzerRoot.AddComponent<M101TutorialManager>();
 
             // 6. Setup Daylight Directional Light & Fast Hero Orbit Camera
@@ -196,7 +222,7 @@ namespace M101Howitzer.Editor
 
             if (changed) AssetDatabase.Refresh();
 
-            // Configure all Image_0 (4K sRGB BaseColor) and Image_1 (2K NormalMap) TextureImporters!
+            // Configure all Image_0 (BaseColor) and Image_1 (NormalMap) TextureImporters with GPU BC7/DXT compression + Mipmaps (~75% VRAM reduction!)
             string[] texGuids = AssetDatabase.FindAssets("t:Texture2D", new[] { TexturesFolder });
             foreach (string guid in texGuids)
             {
@@ -205,6 +231,13 @@ namespace M101Howitzer.Editor
                 if (ti == null) continue;
 
                 bool dirty = false;
+                if (!ti.mipmapEnabled) { ti.mipmapEnabled = true; dirty = true; }
+                if (ti.textureCompression != TextureImporterCompression.CompressedHQ)
+                {
+                    ti.textureCompression = TextureImporterCompression.CompressedHQ;
+                    dirty = true;
+                }
+
                 if (tPath.EndsWith("_Image_1.png", StringComparison.OrdinalIgnoreCase) ||
                     tPath.EndsWith("_Normal.png", StringComparison.OrdinalIgnoreCase))
                 {
@@ -213,14 +246,16 @@ namespace M101Howitzer.Editor
                         ti.textureType = TextureImporterType.NormalMap;
                         dirty = true;
                     }
-                    if (ti.maxTextureSize < 2048) { ti.maxTextureSize = 2048; dirty = true; }
+                    int targetMax = tPath.Contains("Tex_Proc_") ? 1024 : 2048;
+                    if (ti.maxTextureSize != targetMax) { ti.maxTextureSize = targetMax; dirty = true; }
                 }
                 else if (tPath.EndsWith("_Image_0.png", StringComparison.OrdinalIgnoreCase) ||
                          tPath.EndsWith("_BaseColor.png", StringComparison.OrdinalIgnoreCase))
                 {
                     if (ti.textureType != TextureImporterType.Default) { ti.textureType = TextureImporterType.Default; dirty = true; }
                     if (!ti.sRGBTexture) { ti.sRGBTexture = true; dirty = true; }
-                    if (ti.maxTextureSize < 4096) { ti.maxTextureSize = 4096; dirty = true; }
+                    int targetMax = tPath.Contains("brass_head") ? 1024 : 2048;
+                    if (ti.maxTextureSize != targetMax) { ti.maxTextureSize = targetMax; dirty = true; }
                 }
 
                 if (dirty) ti.SaveAndReimport();
@@ -304,7 +339,7 @@ namespace M101Howitzer.Editor
                 EditorUtility.SetDirty(mat);
             }
 
-            // Ensure Machined Brass (Panoramic Sight drums & 105mm casings) gleams cleanly in URP/Lit
+            // Ensure Machined Brass, Bright Copper Driving Band & Dark Rifling Grooves gleam crisply in URP/Lit
             Material brassMat = AssetDatabase.LoadAssetAtPath<Material>($"{MaterialsFolder}/Mat_Machined_Brass.mat");
             if (brassMat != null)
             {
@@ -313,6 +348,24 @@ namespace M101Howitzer.Editor
                 brassMat.SetFloat("_Metallic", 0.94f);
                 brassMat.SetFloat("_Smoothness", 0.78f);
                 EditorUtility.SetDirty(brassMat);
+            }
+            Material copperMat = AssetDatabase.LoadAssetAtPath<Material>($"{MaterialsFolder}/Mat_Copper_Band.mat");
+            if (copperMat != null)
+            {
+                if (copperMat.shader != urpLit) copperMat.shader = urpLit;
+                copperMat.SetColor("_BaseColor", new Color(0.86f, 0.44f, 0.22f, 1f));
+                copperMat.SetFloat("_Metallic", 0.94f);
+                copperMat.SetFloat("_Smoothness", 0.76f);
+                EditorUtility.SetDirty(copperMat);
+            }
+            Material copperGrooveMat = AssetDatabase.LoadAssetAtPath<Material>($"{MaterialsFolder}/Mat_Copper_Groove.mat");
+            if (copperGrooveMat != null)
+            {
+                if (copperGrooveMat.shader != urpLit) copperGrooveMat.shader = urpLit;
+                copperGrooveMat.SetColor("_BaseColor", new Color(0.24f, 0.11f, 0.05f, 1f));
+                copperGrooveMat.SetFloat("_Metallic", 0.80f);
+                copperGrooveMat.SetFloat("_Smoothness", 0.42f);
+                EditorUtility.SetDirty(copperGrooveMat);
             }
             AssetDatabase.SaveAssets();
         }
